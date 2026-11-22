@@ -4,12 +4,19 @@ author: 'foreai-co'
 
 inputs:
   test_id:
-    description: 'ID of the test to be run.'
+    description: 'ID of the test to be run. Either this or collection_id should be provided.'
     required: false
     default: ''
   
+  collection_id:
+    description: 'ID of the collection to be run.'
+    required: false
+    default: ''
+
   test_suite_id:
-    description: 'ID of the test suite to be run.'
+    description: >-
+      Older name of collection_id, kept for existing workflows. Despite its name it takes
+      the ID of a collection. If both are set, collection_id is used.
     required: false
     default: ''
   
@@ -38,6 +45,26 @@ inputs:
 
   browser_type_override:
     description: 'Browser type to use for the test: chromium, firefox, or webkit. Defaults to chromium'
+    required: false
+    default: ''
+
+  app_file_id_override:
+    description: 'ID of the app file to run the tests on instead of their own app.'
+    required: false
+    default: ''
+
+  app_name_override:
+    description: 'Name of the app to run the tests on instead of their own app. Needs app_platform_override.'
+    required: false
+    default: ''
+
+  app_platform_override:
+    description: 'Platform of the app set in app_name_override: android or ios.'
+    required: false
+    default: ''
+
+  app_tag_override:
+    description: 'Tag of the app set in app_name_override whose file to run the tests on. Defaults to latest.'
     required: false
     default: ''
 

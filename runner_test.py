@@ -4,7 +4,22 @@ import unittest
 from unittest.mock import patch
 
 import requests
+from dotenv import load_dotenv
+
 import runner as runner_module
+
+
+def fetch_openapi_spec() -> dict:
+    """Fetches the backend's OpenAPI spec, to check the requests the actions send against."""
+    # The backend only serves its spec to a signed-in user.
+    load_dotenv()
+    with requests.Session() as session:
+        if not runner_module.login_service_account(
+                session, os.environ["CJ_PROD_SERVICE_ACCOUNT_KEY"]):
+            raise RuntimeError("Failed to login the CJ_PROD_SERVICE_ACCOUNT_KEY service account.")
+        response = session.get(f"{runner_module.get_backend_url()}/openapi.json", timeout=10)
+    response.raise_for_status()
+    return response.json()
 
 
 class RunnerTests(unittest.TestCase):
@@ -13,10 +28,7 @@ class RunnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Fetch the OpenAPI spec once for all tests."""
-        # Load OpenAPI spec for the backend.
-        response = requests.get(f"{runner_module.get_backend_url()}/openapi.json", timeout=10)
-        response.raise_for_status()
-        cls.openapi_spec = response.json()
+        cls.openapi_spec = fetch_openapi_spec()
 
     @classmethod
     def tearDownClass(cls):
@@ -216,13 +228,15 @@ class RunnerTests(unittest.TestCase):
 
         with patch.dict(os.environ, {
             "INPUT_SERVICE_ACCOUNT_KEY": "test_key",
-            "INPUT_TEST_SUITE_ID": "collection-id",
+            "INPUT_COLLECTION_ID": "collection-id",
             "INPUT_WEBSITE_URL_OVERRIDE": "https://example.com",
             "INPUT_VARIABLE_OVERRIDES": (
                 '{"3f2504e0-4f89-11d3-9a0c-0305e82c3301":'
                 ' {"kind": "non_secret", "value": "bar"}}'
             ),
             "INPUT_BROWSER_TYPE_OVERRIDE": "firefox",
+            "INPUT_APP_NAME_OVERRIDE": "My App",
+            "INPUT_APP_PLATFORM_OVERRIDE": "android",
         }, clear=True):
             with patch.object(session, "post", side_effect=fake_post):
                 with patch.object(session, "get", side_effect=fake_get):
@@ -290,7 +304,7 @@ class RunnerTests(unittest.TestCase):
 
         with patch.dict(os.environ, {
             "INPUT_SERVICE_ACCOUNT_KEY": "test_key",
-            "INPUT_TEST_SUITE_ID": "collection-id",
+            "INPUT_COLLECTION_ID": "collection-id",
         }, clear=True):
             with patch.object(session, "post", side_effect=fake_post):
                 with patch.object(session, "get", side_effect=fake_get):
@@ -365,7 +379,7 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(statuses=statuses, fail_on_skipped=fail_on_skipped,
                               fail_on_not_runnable=fail_on_not_runnable):
                 result, output_msg, failed_run_ids = self._run_with_statuses(statuses, {
-                    "INPUT_TEST_SUITE_ID": "collection-id",
+                    "INPUT_COLLECTION_ID": "collection-id",
                     "INPUT_FAIL_ON_SKIPPED": fail_on_skipped,
                     "INPUT_FAIL_ON_NOT_RUNNABLE": fail_on_not_runnable,
                 })
@@ -373,9 +387,29 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(msg, output_msg)
                 self.assertEqual(failed_run_ids, ids)
 
+    def test_collection_id_and_test_suite_id(self):
+        """Test that test_suite_id is an older name of collection_id, which takes precedence."""
+        cases = [
+            {"INPUT_COLLECTION_ID": "collection-id"},
+            {"INPUT_TEST_SUITE_ID": "collection-id"},
+            {"INPUT_COLLECTION_ID": "collection-id", "INPUT_TEST_SUITE_ID": "other-id"},
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                # The fake backend only knows the collection "collection-id".
+                result, msg, _ = self._run_with_statuses(["passed"], env)
+                self.assertTrue(result, msg)
+                self.assertIn("1 passed, 0 failed", msg)
+
+    def test_no_test_or_collection(self):
+        """Test that the action fails without a test or a collection to run."""
+        result, msg, _ = self._run_with_statuses(["passed"], {})
+        self.assertFalse(result)
+        self.assertEqual(msg, "Failed: Either test_id or collection_id should be provided.")
+
     def test_handle_bulk_test_run_defaults_for_not_executed_runs(self):
         """Test that by default not runnable runs fail the action and skipped runs do not."""
-        env = {"INPUT_TEST_SUITE_ID": "collection-id"}
+        env = {"INPUT_COLLECTION_ID": "collection-id"}
         self.assertTrue(self._run_with_statuses(["passed", "skipped"], env)[0])
         self.assertFalse(self._run_with_statuses(["passed", "not_runnable"], env)[0])
 
@@ -397,6 +431,42 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result, success)
                 self.assertEqual(output_msg, msg)
                 self.assertEqual(failed_run_ids, ids)
+
+    def test_app_override_from_env(self):
+        """Test how the app overrides are read into run settings."""
+        cases = [
+            ({}, None),
+            ({"INPUT_APP_FILE_ID_OVERRIDE": "file-id"},
+             {"kind": "app_file_id", "app_file_id": "file-id"}),
+            ({"INPUT_APP_NAME_OVERRIDE": "My App", "INPUT_APP_PLATFORM_OVERRIDE": "Android"},
+             {"kind": "app_tag", "app_name": "My App", "platform": "android", "tag": "latest"}),
+            ({"INPUT_APP_NAME_OVERRIDE": "My App", "INPUT_APP_PLATFORM_OVERRIDE": "ios",
+              "INPUT_APP_TAG_OVERRIDE": "1.4.3"},
+             {"kind": "app_tag", "app_name": "My App", "platform": "ios", "tag": "1.4.3"}),
+        ]
+        for env, expected in cases:
+            with self.subTest(env=env):
+                with patch.dict(os.environ, env, clear=True):
+                    run_settings = runner_module._create_run_settings_from_env()
+                self.assertEqual(run_settings.get("mobile_app_override"), expected)
+
+    def test_invalid_app_override_from_env(self):
+        """Test that inconsistent app overrides are rejected."""
+        cases = [
+            {"INPUT_APP_FILE_ID_OVERRIDE": "file-id", "INPUT_APP_NAME_OVERRIDE": "My App"},
+            {"INPUT_APP_NAME_OVERRIDE": "My App"},
+            {"INPUT_APP_NAME_OVERRIDE": "My App", "INPUT_APP_PLATFORM_OVERRIDE": "windows"},
+            {"INPUT_APP_PLATFORM_OVERRIDE": "android"},
+            {"INPUT_APP_TAG_OVERRIDE": "latest"},
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                with patch.dict(os.environ, {"INPUT_SERVICE_ACCOUNT_KEY": "test_key", **env},
+                                clear=True):
+                    result, msg, _ = runner_module.run(requests.Session())
+                self.assertFalse(result)
+                self.assertTrue(msg.startswith("Failed: "), msg)
+
 
 if __name__ == "__main__":
     unittest.main()

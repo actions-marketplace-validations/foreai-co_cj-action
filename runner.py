@@ -16,6 +16,9 @@ FAILED_STATUSES = ("failed", "cancelled", "aborted")
 NOT_EXECUTED_STATUSES = {"skipped": "false", "not_runnable": "true"}
 FINISHED_STATUSES = ("passed", *FAILED_STATUSES, *NOT_EXECUTED_STATUSES)
 
+APP_PLATFORMS = ("android", "ios")
+DEFAULT_APP_TAG = "latest"
+
 
 def get_backend_url() -> str:
     """Returns the backend URL, honouring an optional override.
@@ -49,6 +52,56 @@ def _get_headers(token: str) -> dict:
         "Content-Type": "application/json"
     }
 
+
+def _get_app_override_from_env() -> dict | None:
+    """Reads the app to run the tests on instead of their own, None to run their own.
+
+    The app is either one of its files, by ID, or one of its tags, by the app's name
+    and platform and the tag (``latest`` by default).
+    """
+    app_file_id = os.getenv("INPUT_APP_FILE_ID_OVERRIDE", "").strip()
+    app_name = os.getenv("INPUT_APP_NAME_OVERRIDE", "").strip()
+    platform = os.getenv("INPUT_APP_PLATFORM_OVERRIDE", "").strip().lower()
+    tag = os.getenv("INPUT_APP_TAG_OVERRIDE", "").strip()
+
+    if app_file_id:
+        if app_name or platform or tag:
+            raise ValueError(
+                "Set either app_file_id_override or app_name_override, "
+                "app_platform_override and app_tag_override, not both."
+            )
+        return {"kind": "app_file_id", "app_file_id": app_file_id}
+    if not app_name:
+        if platform or tag:
+            raise ValueError(
+                "app_platform_override and app_tag_override need app_name_override.")
+        return None
+    if platform not in APP_PLATFORMS:
+        raise ValueError(
+            f"app_platform_override must be one of {', '.join(APP_PLATFORMS)} "
+            "when app_name_override is set."
+        )
+    return {
+        "kind": "app_tag",
+        "app_name": app_name,
+        "platform": platform,
+        "tag": tag or DEFAULT_APP_TAG,
+    }
+
+
+def _get_collection_id_from_env() -> str:
+    """Reads the collection to run from collection_id, else from its older name test_suite_id.
+
+    test_suite_id has always taken the ID of a collection, despite its name.
+    """
+    collection_id = os.getenv("INPUT_COLLECTION_ID", "").strip()
+    test_suite_id = os.getenv("INPUT_TEST_SUITE_ID", "").strip()
+    if collection_id and test_suite_id and collection_id != test_suite_id:
+        print(f"Warning: Both collection_id and test_suite_id are set; "
+              f"running collection {collection_id}.")
+    return collection_id or test_suite_id
+
+
 def _create_run_settings_from_env() -> dict:
     """Creates run settings from environment variables."""
     run_settings = {}
@@ -64,9 +117,13 @@ def _create_run_settings_from_env() -> dict:
     browser_type_override = os.getenv("INPUT_BROWSER_TYPE_OVERRIDE", "")
     if browser_type_override:
         run_settings["browser_type_override"] = browser_type_override.lower()
+    app_override = _get_app_override_from_env()
+    if app_override:
+        run_settings["mobile_app_override"] = app_override
     return run_settings
 
-def _login_service_account(session: requests.Session, service_account_key: str) -> bool:
+
+def login_service_account(session: requests.Session, service_account_key: str) -> bool:
     """Logs in the service account and updates session headers."""
     session.headers.update(_get_headers(service_account_key))
     response = session.post(f"{get_backend_url()}/auth/login_service_account")
@@ -249,7 +306,7 @@ def run(session: requests.Session) -> tuple[bool, str, list[str]]:
             - Third element: List of failed test run IDs (empty if all passed or on error).
     """
     test_id = os.getenv("INPUT_TEST_ID", "")
-    collection_id = os.getenv("INPUT_TEST_SUITE_ID", "")
+    collection_id = _get_collection_id_from_env()
     service_account_key = os.getenv("INPUT_SERVICE_ACCOUNT_KEY", "")
 
     wait_timeout_seconds = int(os.getenv("INPUT_WAIT_TIMEOUT_SECONDS", "300"))
@@ -268,7 +325,7 @@ def run(session: requests.Session) -> tuple[bool, str, list[str]]:
         return False, f"Failed: {e}", []
 
     try:
-        if not _login_service_account(session, service_account_key):
+        if not login_service_account(session, service_account_key):
             return False, "Failed to login service account.", []
 
         if test_id:
@@ -281,7 +338,7 @@ def run(session: requests.Session) -> tuple[bool, str, list[str]]:
             )
 
         if not collection_id:
-            return False, "Failed: Either test_id or test_suite_id should be provided.", []
+            return False, "Failed: Either test_id or collection_id should be provided.", []
 
         return _handle_bulk_test_run(
             session=session,
